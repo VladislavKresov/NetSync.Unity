@@ -8,4 +8,6 @@ A key exchange with a pinned server identity, an encrypted login and server-side
 2. Build and run two instances on one machine: **Start server** in one, **Log in** in the other (`alice` / `secret`).
 3. Try a wrong password: the refusal and the server's reason reach the client through `ConnectFailed`.
 
-For a single-machine demo the server writes its public key to a temporary file and the client pins it. In a real game the public key ships with the client (`trustedServerKeys`, base64), and the private key stays in the server's secret store — set `ServerIdentity` from code, never from the scene.
+The two instances must share a trusted local cache directory. At startup the demo server writes its public key to `netsync-server.pub` there. The client requires a readable key of the expected size before attempting login. The handshake checks that the server owns that key before sending credentials. If the file is missing or damaged, restart the demo server.
+
+In a real game, distribute the trusted public key with the client (`trustedServerKeys`, base64) and load `ServerIdentity` from the server's secret store. Use the sample accounts only for local testing.

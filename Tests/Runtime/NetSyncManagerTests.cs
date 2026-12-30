@@ -212,6 +212,51 @@ namespace NetSync.Unity.Tests {
         }
 
         [UnityTest]
+        public IEnumerator Stop_During_Approval_Cancels_Only_The_Pending_Attempt() {
+            // A lost cancellation must fail the test before either side times out.
+            var server = Create(NetSyncManager.NetRole.Server, manager => manager.connectTimeoutMs = 60_000);
+            var client = Create(NetSyncManager.NetRole.Client, manager => manager.connectTimeoutMs = 60_000);
+            var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var approval = new TaskCompletionSource<ConnectionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.ConnectionApprover = request => {
+                requested.TrySetResult(true);
+                return new ValueTask<ConnectionDecision>(approval.Task);
+            };
+            int connected = 0;
+            Exception failure = null;
+            client.Connected += () => connected++;
+            client.ConnectFailed += error => failure = error;
+            server.StartNetwork();
+            yield return Until(() => server.IsServer, "server start");
+            try {
+                var first = client.ConnectToAsync("127.0.0.1", server.ServerPort);
+                var original = client.Client;
+                yield return Until(() => requested.Task.IsCompleted, "pending approval");
+
+                var duplicate = client.ConnectToAsync("127.0.0.1", server.ServerPort);
+                Assert.IsTrue(duplicate.IsCompleted);
+                Assert.AreSame(original, client.Client, "duplicate call must keep the original attempt");
+                Assert.IsFalse(first.IsCompleted);
+
+                client.StopNetwork();
+                server.ConnectionApprover = null;
+                var restart = client.ConnectToAsync("127.0.0.1", server.ServerPort);
+                var replacement = client.Client;
+                yield return Until(() => first.IsCompleted && restart.IsCompleted && client.IsClient, "cancel and restart");
+                Assert.AreEqual(TaskStatus.RanToCompletion, first.Status);
+                Assert.AreEqual(TaskStatus.RanToCompletion, restart.Status);
+                Assert.AreNotSame(original, replacement);
+                Assert.AreSame(replacement, client.Client);
+                Assert.IsFalse(original.IsConnected);
+                Assert.AreEqual(1, connected);
+                Assert.IsNull(failure);
+            }
+            finally {
+                approval.TrySetResult(ConnectionDecision.Accept());
+            }
+        }
+
+        [UnityTest]
         public IEnumerator Relay_Room_Connects_Host_And_Client() {
             var relay = new NetRelayServer();
             var start = relay.StartAsync(0);
@@ -281,6 +326,22 @@ namespace NetSync.Unity.Tests {
 
             yield return Until(() => !double.IsNaN(client.ServerTimeMs), "clock sync");
             Assert.Less(Math.Abs(client.ServerTimeMs - server.ServerTimeMs), 100.0, "shared clock");
+        }
+
+        [UnityTest]
+        public IEnumerator Client_Can_Start_Again_After_A_Kick() {
+            var server = Create(NetSyncManager.NetRole.Server);
+            var client = Create(NetSyncManager.NetRole.Client);
+            NetConnection connection = null;
+            server.ConnectionOpened += opened => connection = opened;
+            yield return StartPair(server, client);
+            yield return Until(() => connection != null, "connection opened");
+
+            var kick = connection.DisconnectAsync();
+            yield return Until(() => kick.IsCompleted && !client.IsClient, "client kicked");
+            client.StartNetwork();
+            yield return Until(() => client.IsClient, "manual reconnect");
+            Assert.AreEqual(1, server.Server.ConnectionCount);
         }
 
         [UnityTest]

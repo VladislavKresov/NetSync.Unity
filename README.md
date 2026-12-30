@@ -32,7 +32,7 @@ Requires Unity **2021.2 or newer**.
 2. In Package Manager choose *Add package from git URL…* and enter:
 
    ```
-   https://github.com/VladislavKresov/NetSync.Unity.git
+   https://github.com/VladislavKresov/NetSync.Unity.git#v2.0.0-rc.10
    ```
 
 3. Add **NetSync → NetSync Manager** to a GameObject and set **Role** to `Host`, or to `Client` in the second instance. With **LAN discovery** on, clients find the host without an address.
@@ -81,8 +81,8 @@ Import them from Package Manager → **NetSync for Unity** → **Samples**. Each
 | Position Sync | UDP snapshots interpolated on the server clock |
 | Secure Login | encrypted login and server-side approval |
 | Server Browser | LAN server list with players and ping |
-| File Transfer | large files next to real-time traffic |
-| Relay Room | player-hosted rooms by room code |
+| File Transfer | files up to 32 MiB alongside real-time traffic in this demo |
+| Relay Room | player-hosted rooms with a private invite and encrypted channels |
 
 ## Before you ship
 
@@ -90,6 +90,6 @@ Import them from Package Manager → **NetSync for Unity** → **Samples**. Each
 - **Platforms:** Windows is tested. Android and iOS use the same sockets but haven't been tested on devices. WebGL is not supported.
 - **Background:** events arrive only while `Update` runs. Keep **Run In Background** on when testing two instances on one machine.
 
-The full API is on `net.Client` and `net.Server`; see the [core documentation](https://github.com/VladislavKresov/NetSync/blob/main/docs/Home.md). To use a newer core than this package asks for, add it to your manifest, e.g. `"com.netsync.core": "2.0.1"`: Unity picks the highest version requested.
+The full API is on `net.Client` and `net.Server`. See the [core documentation](https://github.com/VladislavKresov/NetSync/blob/main/docs/README.md). To use a newer core than this package asks for, add it to your manifest, e.g. `"com.netsync.core": "2.0.1"`. Unity picks the highest version requested.
 
 MIT License.

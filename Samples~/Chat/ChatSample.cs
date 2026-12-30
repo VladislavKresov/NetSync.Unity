@@ -5,7 +5,7 @@ using NetSync.Unity;
 using UnityEngine;
 
 namespace NetSync.Unity.Samples {
-    /// <summary>One line of chat: a typed message, no manual byte handling. A struct costs no allocation per message.</summary>
+    /// <summary>One line of chat. The receiver decodes the author and text into new strings.</summary>
     public struct ChatLine : INetMessage {
         public string Author;
         public string Text;

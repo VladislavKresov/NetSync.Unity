@@ -1,12 +1,12 @@
 {
   "name": "com.netsync.unity",
-  "version": "2.0.0-rc.8",
+  "version": "2.0.0-rc.10",
   "displayName": "NetSync for Unity",
   "homepage": "https://github.com/VladislavKresov/NetSync.Unity",
   "description": "Unity adapter for the NetSync networking core: MonoBehaviour integration, main-thread events and Vector/Quaternion serialization. The core (com.netsync.core) is installed with it: TCP and UDP channels, reliable UDP, authentication and encryption, relay with hole punching, time sync, LAN discovery.",
   "unity": "2021.2",
   "dependencies": {
-    "com.netsync.core": "2.0.0-rc.8"
+    "com.netsync.core": "2.0.0-rc.10"
   },
   "license": "MIT",
   "keywords": [
@@ -43,12 +43,12 @@
     },
     {
       "displayName": "File Transfer",
-      "description": "A file of any size on a low-priority channel next to real-time traffic.",
+      "description": "A low-priority transfer alongside real-time traffic. The demo limits each file to 32 MiB.",
       "path": "Samples~/FileTransfer"
     },
     {
       "displayName": "Relay Room",
-      "description": "Player-hosted rooms through a relay by room code, with UDP hole punching.",
+      "description": "Player-hosted rooms with a private invite, encrypted channels and UDP hole punching.",
       "path": "Samples~/RelayRoom"
     }
   ]

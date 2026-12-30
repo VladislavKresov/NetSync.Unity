@@ -35,6 +35,7 @@ namespace NetSync.Unity.Samples {
         private void Awake() {
             _net = GetComponent<NetSyncManager>();
             _net.startAutomatically = false;
+            _net.Disconnected += reason => _snapshots.Clear(); // a restarted server has a new clock
 
             _cube = GameObject.CreatePrimitive(PrimitiveType.Cube).transform;
             if (Camera.main == null) {

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using NetSync.Discovery;
 using NetSync.Messaging;
@@ -148,10 +149,10 @@ namespace NetSync.Unity {
         /// <summary>Sent with every connect (login token, version…), encrypted when a key exchange is set.</summary>
         public byte[] ConnectData { get; set; }
 
-        /// <summary>Server, Ecdh mode: signs handshakes. Set it from code — keep the private key out of the scene.</summary>
+        /// <summary>Server, Ecdh mode: proves its identity during key exchange. Set it from code.</summary>
         public NetIdentity ServerIdentity { get; set; }
 
-        /// <summary>Server: decides who may join, from their connect data. Null = everyone.</summary>
+        /// <summary>Server: decides who may join on a network thread. Null accepts everyone.</summary>
         public ConnectionApprover ConnectionApprover {
             get => _approver;
             set {
@@ -211,13 +212,20 @@ namespace NetSync.Unity {
         /// <summary>Each message as a new array; prefer <see cref="ServerMessageReceived"/> every frame.</summary>
         public event Action<NetConnection, byte, byte[]> ServerDataReceived;
 
-        private readonly ConcurrentQueue<Action> _mainThread = new ConcurrentQueue<Action>();
+        private const int MaxPendingDiscoveries = 256;
+        private readonly ConcurrentQueue<(LanServerListener Listener, DiscoveredServer Server)> _discoveries =
+            new ConcurrentQueue<(LanServerListener, DiscoveredServer)>();
         private ConnectionApprover _approver;
         private Func<IPEndPoint, ReadOnlyMemory<byte>, byte[]> _queryHandler;
         private byte[] _discoveryPayload;
         private LanServerBroadcaster _broadcaster;
         private LanServerListener _listener;
+        private CancellationTokenSource _startingServer;
+        private CancellationTokenSource _connectingClient;
+        private string _clientHost;
+        private int _clientPort;
         private bool _resumeAfterPause;
+        private bool _resumeLanSearch;
         private bool _serverReady;
         private bool _clientConnected;
         private readonly List<Action<NetClientMessenger>> _clientHandlers = new List<Action<NetClientMessenger>>();
@@ -256,6 +264,8 @@ namespace NetSync.Unity {
                 Debug.LogWarning("[NetSync] Server already started");
                 return;
             }
+            using var startup = new CancellationTokenSource();
+            _startingServer = startup;
             NetServer server = null;
             try {
                 server = new NetServer(BuildConfig(forClient: false));
@@ -271,12 +281,12 @@ namespace NetSync.Unity {
                     _serverHandlers.ForEach(add => add(ServerMessenger));
                 }
                 if (useRelay) {
-                    await AddRelayRoomAsync(server);
+                    await AddRelayRoomAsync(server, startup.Token);
+                    startup.Token.ThrowIfCancellationRequested();
                 }
-                int boundPort = await server.StartAsync(port);
-                if (Server != server) {
-                    return; // stopped while starting
-                }
+                int boundPort = await server.StartAsync(port, startup.Token);
+                startup.Token.ThrowIfCancellationRequested();
+                _startingServer = null;
                 Debug.Log($"[NetSync] Server listening on port {boundPort}");
                 if (lanDiscovery) {
                     _broadcaster = new LanServerBroadcaster(GetAppId(), boundPort, logger: UnityNetLogger.Instance);
@@ -289,17 +299,25 @@ namespace NetSync.Unity {
                 ServerStarted?.Invoke();
             }
             catch (Exception ex) {
+                if (startup.IsCancellationRequested) {
+                    // StopNetwork detached this instance while its startup still owned the transports.
+                    server?.Dispose();
+                    return;
+                }
                 Debug.LogError($"[NetSync] Failed to start server: {ex.Message}");
                 if (Server == server) {
+                    _startingServer = null;
                     ReleaseServer();
                 }
             }
         }
 
-        private async Task AddRelayRoomAsync(NetServer server) {
+        private async Task AddRelayRoomAsync(NetServer server, CancellationToken ct) {
             RoomCode = string.IsNullOrEmpty(roomCode) ? RelayRoom.NewRoomCode() : roomCode;
+            var endpoint = await ResolveAsync(relayAddress, relayPort);
+            ct.ThrowIfCancellationRequested();
             var room = new RelayRoom(RoomCode) {
-                RelayEndPoint = await ResolveAsync(relayAddress, relayPort),
+                RelayEndPoint = endpoint,
                 AllowDirect = allowDirectPath
             };
             var slots = new HashSet<TransportType>();
@@ -320,9 +338,13 @@ namespace NetSync.Unity {
         }
 
         public async Task StartClientAsync() {
-            if (Client != null) {
+            if (_connectingClient != null || IsClient || (Client != null && Client.IsConnected)) {
                 Debug.LogWarning("[NetSync] Client already started");
                 return;
+            }
+            // A disconnected client may still own a reconnect loop or the previous relay room.
+            if (Client != null) {
+                ReleaseClient();
             }
             if (useRelay) {
                 if (string.IsNullOrEmpty(roomCode)) {
@@ -345,9 +367,11 @@ namespace NetSync.Unity {
         }
 
         public async Task StartHostAsync() {
-            await StartServerAsync();
-            if (IsServer) {
-                await ConnectToAsync("127.0.0.1", Server.Port); // the local player never goes through the relay
+            var start = StartServerAsync();
+            var server = Server;
+            await start;
+            if (Server == server && IsServer) {
+                await ConnectToAsync("127.0.0.1", server.Port); // the local player never goes through the relay
             }
         }
 
@@ -358,7 +382,12 @@ namespace NetSync.Unity {
             }
             var listener = new LanServerListener(GetAppId(), logger: UnityNetLogger.Instance);
             // Fires on a background thread: everything Unity-facing moves to Update.
-            listener.ServerDiscovered += found => _mainThread.Enqueue(() => OnServerDiscovered(listener, found));
+            listener.ServerDiscovered += found => {
+                // Announcements repeat. Bound the backlog while Update is paused or disabled.
+                if (_discoveries.Count < MaxPendingDiscoveries) {
+                    _discoveries.Enqueue((listener, found));
+                }
+            };
             try {
                 listener.Start();
                 _listener = listener;
@@ -369,6 +398,7 @@ namespace NetSync.Unity {
         }
 
         public void StopLanSearch() {
+            _resumeLanSearch = false;
             _listener?.Dispose();
             _listener = null;
         }
@@ -378,7 +408,7 @@ namespace NetSync.Unity {
                 return; // stopped meanwhile
             }
             ServerDiscovered?.Invoke(found);
-            if (autoJoinDiscovered) {
+            if (autoJoinDiscovered && _listener == listener) {
                 StopLanSearch();
                 _ = ConnectToAsync(found.EndPoint.Address.ToString(), found.EndPoint.Port);
             }
@@ -386,22 +416,26 @@ namespace NetSync.Unity {
 
         /// <summary>Connects this client to a specific server.</summary>
         public async Task ConnectToAsync(string host, int serverPort) {
+            if (_connectingClient != null || (Client != null && Client.IsConnected)) {
+                Debug.LogWarning("[NetSync] Already connecting or connected");
+                return;
+            }
+            using var attempt = new CancellationTokenSource();
+            _connectingClient = attempt;
+            _clientHost = host;
+            _clientPort = serverPort;
             NetClient client = null;
             try {
-                if (Client != null && Client.IsConnected) {
-                    Debug.LogWarning("[NetSync] Already connected");
-                    return;
-                }
                 client = Client ?? CreateClient();
-                await client.ConnectAsync(host, serverPort, ConnectData);
-                if (Client != client) {
-                    return; // stopped while connecting
-                }
+                await client.ConnectAsync(host, serverPort, ConnectData, attempt.Token);
+                attempt.Token.ThrowIfCancellationRequested();
+                _connectingClient = null;
                 Debug.Log($"[NetSync] Connected to {host}:{serverPort} (id={client.ConnectionId}, {client.CipherSuite})");
             }
             catch (Exception ex) {
-                if (client != null && Client != client) {
-                    return; // stopped while connecting
+                if (attempt.IsCancellationRequested) {
+                    client?.Dispose(); // a successful Join may have raced cancellation
+                    return;
                 }
                 Debug.LogWarning($"[NetSync] Failed to connect to {host}:{serverPort}: {ex.Message}");
                 ReleaseClient();
@@ -413,10 +447,16 @@ namespace NetSync.Unity {
             var client = new NetClient(BuildConfig(forClient: true));
             Client = client;
             client.Connected += () => {
+                if (Client != client) {
+                    return; // stopped before the first poll
+                }
                 _clientConnected = true;
                 Connected?.Invoke();
             };
             client.Disconnected += reason => {
+                if (Client != null && Client != client) {
+                    return;
+                }
                 _clientConnected = false;
                 Disconnected?.Invoke(reason);
             };
@@ -550,8 +590,8 @@ namespace NetSync.Unity {
         }
 
         private void Update() {
-            while (_mainThread.TryDequeue(out var action)) {
-                action();
+            for (int i = 0; i < MaxPendingDiscoveries && _discoveries.TryDequeue(out var found); i++) {
+                OnServerDiscovered(found.Listener, found.Server);
             }
             // Polled delivery: all events surface here, on the main thread.
             Client?.PollEvents();
@@ -562,13 +602,28 @@ namespace NetSync.Unity {
             if (pauseBehavior != PauseBehavior.DisconnectAndResume || !Application.isMobilePlatform) {
                 return;
             }
-            if (paused && (Client != null || Server != null)) {
-                _resumeAfterPause = true;
+            if (paused && (Client != null || Server != null || _listener != null)) {
+                bool network = Client != null || Server != null;
+                bool search = _listener != null;
                 StopNetwork();
+                _resumeAfterPause = network;
+                _resumeLanSearch = search;
             }
-            else if (!paused && _resumeAfterPause) {
-                _resumeAfterPause = false;
-                StartNetwork();
+            else if (!paused) {
+                if (_resumeAfterPause) {
+                    _resumeAfterPause = false;
+                    if (role == NetRole.Client && !useRelay && !string.IsNullOrEmpty(_clientHost)) {
+                        // A server chosen in a LAN browser need not be the first one to announce.
+                        _ = ConnectToAsync(_clientHost, _clientPort);
+                    }
+                    else {
+                        StartNetwork();
+                    }
+                }
+                if (_resumeLanSearch) {
+                    _resumeLanSearch = false;
+                    StartLanSearch();
+                }
             }
         }
 
@@ -581,6 +636,7 @@ namespace NetSync.Unity {
         }
 
         private void Shutdown() {
+            _resumeAfterPause = false;
             StopLanSearch();
             _broadcaster?.Dispose();
             _broadcaster = null;
@@ -590,9 +646,14 @@ namespace NetSync.Unity {
         }
 
         private void ReleaseClient() {
+            _connectingClient?.Cancel();
+            _connectingClient = null;
             _clientConnected = false;
             ClientMessenger?.Dispose();
             ClientMessenger = null;
+            if (Client != null) {
+                Client.MessageReceived -= OnClientMessage;
+            }
             Client?.Dispose();
             Client = null;
         }
@@ -601,7 +662,17 @@ namespace NetSync.Unity {
             _serverReady = false;
             ServerMessenger?.Dispose();
             ServerMessenger = null;
-            Server?.Dispose();
+            if (Server != null) {
+                Server.MessageReceived -= OnServerMessage;
+            }
+            if (_startingServer != null) {
+                // StartAsync can still be adding listeners. Let its continuation dispose the server.
+                _startingServer.Cancel();
+                _startingServer = null;
+            }
+            else {
+                Server?.Dispose();
+            }
             Server = null;
         }
 
